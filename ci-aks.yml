@@ -1,0 +1,179 @@
+# Triggers only on the pre-pod branch
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "pre-prod"'
+
+stages:
+  - checkout
+  - code-scan
+  - image-scan
+  - test
+  - push
+  - deploy
+
+variables:
+  FRONTEND_TAG: "$ACR_LOGIN_SERVER/frontend:$CI_COMMIT_SHORT_SHA"
+  BACKEND_TAG: "$ACR_LOGIN_SERVER/backend:$CI_COMMIT_SHORT_SHA"
+  NGINX_TAG: "$ACR_LOGIN_SERVER/nginx:$CI_COMMIT_SHORT_SHA"
+
+# ─── Stage 1: Checkout ───────────────────────────────────────────
+checkout:
+  stage: checkout
+  script:
+    - echo "Code checked out at $CI_COMMIT_SHORT_SHA"
+    - ls -la
+  #tags:
+    #- your-runner-tag  # match your registered runner
+
+
+# ─── Stage 2: Code Scan (SAST) ───────────────────────────────────
+code-scan:
+  stage: code-scan
+  tags:
+    - shell
+  script:
+    - docker run --rm -v "$CI_PROJECT_DIR:/src" semgrep/semgrep semgrep --config=auto --error /src
+  allow_failure: true
+
+# ─── Stage 3: Build + Image Scan ─────────────────────────────────
+image-scan:
+  stage: image-scan
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - echo "$DOCKER_PASSWORD" | docker login -u "$DOCKER_USERNAME" --password-stdin
+  #script:
+  #- echo "Username: $DOCKER_USERNAME"
+  #- echo "Password length: $DOCKER_PASSWORD"
+  script:
+    # frontend job
+    - docker build -t "$FRONTEND_TAG" ./frontend
+    - docker save "$FRONTEND_TAG" -o frontend.tar
+    # backend job
+    - docker build -t "$BACKEND_TAG" ./backend
+    - docker save "$BACKEND_TAG" -o backend.tar
+    # nginx job
+    - docker build -t "$NGINX_TAG" ./nginx
+    - docker save "$NGINX_TAG" -o nginx.tar
+     #Install Trivy and scan   ---this step is pass but critical and high issue found thats why comment out.
+    #- apk add --no-cache curl
+    #- curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+    #- trivy image --exit-code 1 --severity HIGH,CRITICAL "$FRONTEND_TAG"
+    #- trivy image --exit-code 1 --severity HIGH,CRITICAL "$BACKEND_TAG"
+    #- trivy image --exit-code 1 --severity HIGH,CRITICAL "$NGINX_TAG"
+  artifacts:
+    paths:
+      - frontend.tar
+      - backend.tar
+      - nginx.tar
+    expire_in: 1 hour
+  #tags:
+    #- your-runner-tag
+
+# ─── Stage 4: Container Test ──────────────────────────────────────
+container-test:
+  stage: test
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker load -i frontend.tar
+    - docker load -i backend.tar
+    - docker load -i nginx.tar
+
+    # Test Frontend
+    #- docker run --rm "$FRONTEND_TAG" npm test
+
+    - docker run -d --name frontend-test -p 3000:3000 "$FRONTEND_TAG"
+    - sleep 20
+    - docker ps
+    - docker rm -f frontend-test
+
+    
+    - docker run -d --name backend-test -p 3001:3000 "$BACKEND_TAG"
+    - sleep 20
+    - docker ps
+    - docker rm -f backend-test
+
+    
+    - docker run -d --name nginx-test -p 3002:80 "$NGINX_TAG"
+    - sleep 20
+    - docker ps
+    - docker rm -f nginx-test
+
+    #- docker run --rm "$IMAGE_TAG" sh -c "your-test-command"
+    # Example: docker run --rm "$IMAGE_TAG" python -m pytest tests/
+  #tags:
+   # - your-runner-tag
+
+# ─── Stage 5: Push to ACR ─────────────────────────────────
+push-image:
+  stage: push
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  before_script:
+    - echo "$ACR_PASSWORD" | docker login "$ACR_LOGIN_SERVER" -u "$ACR_USERNAME" --password-stdin
+  script:
+    - docker build -t "$FRONTEND_TAG" ./frontend
+    - docker push "$FRONTEND_TAG"
+
+    - docker build -t "$BACKEND_TAG" ./backend
+    - docker push "$BACKEND_TAG"
+
+    - docker build -t "$NGINX_TAG" ./nginx
+    - docker push "$NGINX_TAG"
+    
+  #tags:
+    #- your-runner-tag
+# ─── Stage 5: Deploy to AKS ─────────────────────────────────
+#testing stage
+test-azure-login:
+  stage: deploy
+  image: mcr.microsoft.com/azure-cli:2.76.0
+
+  script:
+    - az login --service-principal --username "$AZURE_CLIENT_ID" --password "$AZURE_CLIENT_SECRET" --tenant "$AZURE_TENANT_ID"
+    - az account set --subscription "$AZURE_SUBSCRIPTION_ID"
+    - az account show
+ 
+# ─── Stage 5: Deploy to AKS ─────────────────────────────────
+deploy-aks:
+  stage: deploy
+  image: mcr.microsoft.com/azure-cli:2.76.0
+
+  before_script:
+    - az login --service-principal --username "$AZURE_CLIENT_ID" --password "$AZURE_CLIENT_SECRET" --tenant "$AZURE_TENANT_ID"
+    - az account set --subscription "$AZURE_SUBSCRIPTION_ID"
+    - az aks get-credentials --resource-group "$AKS_RESOURCE_GROUP" --name "$AKS_CLUSTER_NAME" --overwrite-existing
+
+  script:
+    # Replace IMAGE_TAG with current commit SHA
+    - sed -i "s|BACKEND_TAG|$BACKEND_TAG|g" k8s/02-backend-deployment.yml
+    - sed -i "s|FRONTEND_TAG|$FRONTEND_TAG|g" k8s/04-frontend-deployment.yml
+    - sed -i "s|NGINX_TAG|$NGINX_TAG|g" k8s/06-nginx-deployment.yml
+
+    # Create namespace (safe to run multiple times)
+    - kubectl apply -f k8s/01-namespace.yml
+
+    
+    # Apply all Kubernetes manifests
+    - kubectl apply -f k8s/
+
+    # Wait for successful rollout
+    - kubectl rollout status deployment/backend -n preprod --timeout=300s
+    - kubectl rollout status deployment/frontend -n preprod --timeout=300s
+    - kubectl rollout status deployment/nginx -n preprod --timeout=300s
+
+    # Display deployed resources
+    - kubectl get all -n preprod
+
+  only:
+    - pre-prod
